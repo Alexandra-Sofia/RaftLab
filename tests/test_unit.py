@@ -230,9 +230,9 @@ def test_node():
     async def run():
         try:
             n = Node()
-            n._apply_command({"op": "put", "key": "x", "value": "42"})
+            n._apply_to_state_machine({"op": "put", "key": "x", "value": "42"})
             assert n.store["x"] == "42"
-            n._apply_command({"op": "delete", "key": "x"})
+            n._apply_to_state_machine({"op": "delete", "key": "x"})
             assert "x" not in n.store
             ok("_apply_command: put and delete correct")
         except AssertionError as e:
