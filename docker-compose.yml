@@ -1,0 +1,50 @@
+version: "3.9"
+
+x-cluster: &cluster
+  '[{"id":"node1","url":"http://node1:8000"},{"id":"node2","url":"http://node2:8000"},{"id":"node3","url":"http://node3:8000"}]'
+
+services:
+  node1:
+    build: .
+    container_name: node1
+    hostname: node1
+    environment:
+      NODE_ID: node1
+      CLUSTER: *cluster
+      LOG_FILE: /logs/node1.log
+    volumes:
+      - logs:/logs
+    ports:
+      - "8001:8000"
+    restart: always
+
+  node2:
+    build: .
+    container_name: node2
+    hostname: node2
+    environment:
+      NODE_ID: node2
+      CLUSTER: *cluster
+      LOG_FILE: /logs/node2.log
+    volumes:
+      - logs:/logs
+    ports:
+      - "8002:8000"
+    restart: always
+
+  node3:
+    build: .
+    container_name: node3
+    hostname: node3
+    environment:
+      NODE_ID: node3
+      CLUSTER: *cluster
+      LOG_FILE: /logs/node3.log
+    volumes:
+      - logs:/logs
+    ports:
+      - "8003:8000"
+    restart: always
+
+volumes:
+  logs:
