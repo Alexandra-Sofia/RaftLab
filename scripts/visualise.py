@@ -63,7 +63,7 @@ def ts_to_ms(ts: str) -> float:
 
 
 def fetch_logs_from_containers(log_dir: str) -> None:
-    nodes = ["node1", "node2", "node3"]
+    nodes = ["node1", "node2", "node3", "node4", "node5"]
     fetched = 0
     for node in nodes:
         src = f"{node}:/logs/{node}.log"
