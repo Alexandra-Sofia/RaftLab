@@ -89,7 +89,7 @@ services:
     command: python dashboard.py
     environment:
       CLUSTER: *cluster
-      RAFT_NETWORK: raftlab_default
+      RAFT_NETWORK: raftlab_raftnet
       LOG_FILE: /logs/dashboard.log
     volumes:
       - logs:/logs
@@ -111,4 +111,4 @@ volumes:
 
 networks:
   raftnet:
-    name: raftlab_default
+    name: raftlab_raftnet

@@ -170,6 +170,9 @@ class Node:
             "next_index":      dict(self.next_index) if self.role == ROLE_LEADER else {},
             "match_index":     dict(self.match_index) if self.role == ROLE_LEADER else {},
             "client_sessions": len(self.client_sessions),
+            # Diagnostic snapshot for the dashboard. The copy prevents callers
+            # from mutating the live state machine.
+            "state_machine":   dict(self.store),
         }
 
     def _rebuild_state_machine(self) -> None:

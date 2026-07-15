@@ -1,10 +1,11 @@
 """
-dashboard.py — RaftLab cluster control panel.
+dashboard.py - RaftLab cluster control panel.
 """
 
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -117,7 +118,7 @@ TEST_INFO = {
     "unit": {
         "title": "Unit tests",
         "desc": ["Runs 39 isolated logic tests against RaftLog, WAL, and all Node RPC handlers.",
-                 "No Docker or network required — tests run entirely in-process.",
+                 "No Docker or network required - tests run entirely in-process.",
                  "Covers log operations, WAL persist/recover, vote granting and denial (SS5.2, SS5.4.1),",
                  "AppendEntries rules 1-5 (SS5.3), the SS5.4.2 current-term commit guard, and WAL recovery.",
                  "Expected duration: under 5 seconds."],
@@ -136,7 +137,7 @@ TEST_INFO = {
         "title": "Network partition test (S4)",
         "desc": ["Uses docker network disconnect to isolate the current leader from the cluster.",
                  "Verifies the majority partition elects a new leader and writes succeed on it.",
-                 "The isolated leader cannot commit without quorum — CP behaviour (SS5.1).",
+                 "The isolated leader cannot commit without quorum - CP behaviour (SS5.1).",
                  "After healing, verifies the old leader steps down and rejoins as follower.",
                  "Tests: CAP theorem, Election Safety (SS5.2), log repair (SS5.3).",
                  "Expected duration: 15-30 seconds."],
@@ -151,14 +152,16 @@ TEST_INFO = {
         "script": "scripts/full_restart_test.py", "args": [],
     },
     "measure": {
-        "title": "Measurements (M1-M5)",
-        "desc": ["Runs five measurement suites against the live cluster and generates an HTML report.",
-                 "M1: Election time after leader crash — 5 trials.",
-                 "M2: Write latency (client to commit) — 10 trials.",
-                 "M3: Throughput — 50 sequential writes.",
-                 "M4: Rejoin time — stops a follower, writes 20 entries, measures catch-up time.",
-                 "M5: Partition detection — disconnects leader, measures time to new election.",
-                 "Expected duration: 5-10 minutes."],
+        "title": "Measurements (M1-M6)",
+        "desc": ["Runs six live-cluster measurements and generates a native visual dashboard report.",
+                 "M1: Election time after leader crash - 3 trials.",
+                 "M2: Client write latency through quorum commit and local apply - 10 trials.",
+                 "M3: Sequential throughput - 50 writes.",
+                 "M4: Follower catch-up after missing 20 committed writes.",
+                 "M5: Majority recovery after leader network partition.",
+                 "M6: Full-cluster restart and state-machine recovery from WAL.",
+                 "The suite restores stopped or disconnected nodes after every scenario.",
+                 "Expected duration: approximately 2-5 minutes."],
         "script": "scripts/measure_simple.py", "args": ["--json", "/app/results.json"],
     },
 }
@@ -237,19 +240,51 @@ pre.output { background:#fff; border:1px solid #e8e6e1; border-radius:6px; paddi
 .st-done { color:#5a9e7a; font-weight:600; }
 .st-failed { color:#c47c7c; font-weight:600; }
 iframe.report { width:calc(100% - 48px); height:520px; border:1px solid #e8e6e1; border-radius:8px; margin:0 24px 16px; display:none; }
+.measurement-report{max-width:920px;margin:0 auto;padding:22px 24px 50px;color:#2e2e2e}
+.report-heading{display:flex;justify-content:space-between;gap:16px;align-items:flex-start;margin-bottom:18px}
+.report-heading h1{font-size:1.65rem;color:#3d6b57;margin:0 0 4px}.report-heading p{font-size:.82rem;color:#999}
+.report-chip{font-size:11px;color:#3d6b57;background:#eaf2ec;border:1px solid #d6e5da;border-radius:999px;padding:5px 9px;white-space:nowrap}
+.report-context{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin-bottom:28px}
+.report-context span{background:#fff;border:1px solid #e8e6e1;border-radius:7px;padding:10px 12px;font-size:12px;color:#666}
+.report-context strong{display:block;color:#aaa;font-size:10px;text-transform:uppercase;letter-spacing:.07em;margin-bottom:3px}
+.measurement-report>h2{font-size:.76rem;color:#aaa;margin:30px 0 13px;text-transform:uppercase;letter-spacing:.1em}
+.report-summary{width:100%;border-collapse:collapse;margin-bottom:34px;background:transparent;box-shadow:none}
+.report-summary th{text-align:left;font-size:.72rem;color:#bbb;text-transform:uppercase;letter-spacing:.06em;padding:7px 12px;border-bottom:1px solid #e8e6e1}
+.report-summary td{padding:10px 12px;border-bottom:1px solid #eeece8;font-size:.86rem}.report-summary tr:hover td{background:#f0ede8}
+.report-td-id{color:#5a8f75;font-weight:700;width:48px}.report-td-stats{color:#777;font-family:monospace;font-size:.8rem}.report-td-stats.failed{color:#c47c7c}
+.report-metric{background:#fff;border:1px solid #e8e6e1;border-radius:9px;padding:20px 24px;margin-bottom:18px;box-shadow:0 1px 4px rgba(0,0,0,.04)}
+.report-metric-header{display:flex;align-items:baseline;gap:12px;margin-bottom:8px}.report-metric-id{font-size:.78rem;font-weight:700;font-family:monospace;letter-spacing:.08em}.report-metric-title{font-size:1rem;font-weight:600}
+.report-metric-desc{font-size:.84rem;color:#777;margin-bottom:14px;line-height:1.62}.report-chart{width:min(100%,560px);height:auto;display:block;margin-bottom:10px}
+.report-metric-stats{font-size:.78rem;color:#999;font-family:monospace;line-height:1.5}.report-throughput{font-size:3rem;font-weight:700;font-family:monospace;margin:15px 0 10px}.report-throughput span{font-size:1rem;font-weight:400;margin-left:8px}
+.report-verdict{display:flex;flex-direction:column;gap:5px;border-radius:7px;padding:16px 18px;margin:12px 0}.report-verdict.pass{background:#edf5ef;border:1px solid #d7e7db;color:#3d6b57}.report-verdict.fail{background:#fdf0f0;border:1px solid #f0caca;color:#9f5555}.report-verdict strong{font-size:1.3rem}.report-verdict span{font-size:.82rem;line-height:1.5}
+.report-empty{padding:20px;background:#f7f6f3;color:#999;border-radius:6px}.report-footer{margin-top:42px;font-size:.72rem;color:#bbb;text-align:center}
+.latest-measurements{margin:0 24px 16px;background:#fff;border:1px solid #e8e6e1;border-radius:8px;padding:14px 16px}
+.latest-measurements-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px}.latest-measurements-head h3{font-size:13px;color:#3d6b57}
+.latest-metric-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px}.latest-metric{background:#f7f6f3;border-radius:6px;padding:9px 10px}.latest-metric span{display:block;font-size:10px;color:#999;text-transform:uppercase;letter-spacing:.05em}.latest-metric strong{font-size:14px;color:#444}
+.measure-runbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:16px 24px 0}.measure-runbar .hint{font-size:12px;color:#777}.measure-empty{margin:16px 24px;background:#fff;border:1px dashed #d9d6cf;border-radius:8px;padding:28px;text-align:center;color:#777}.measure-empty h2{font-size:16px;color:#3d6b57;margin-bottom:8px}.measure-empty p{font-size:13px;line-height:1.6;margin-bottom:14px}
+.state-machine-summary{margin:0 24px 10px;background:#fff;border:1px solid #e8e6e1;border-left:5px solid #5a9e7a;border-radius:8px;padding:12px 15px;font-size:12px;color:#666}
+.state-machine-summary.mismatch{border-left-color:#c47c7c}
+.state-machine-summary strong{color:#333}
+.state-machine-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;padding:0 24px 18px}
+.state-machine-card{background:#fff;border:1px solid #e8e6e1;border-radius:8px;padding:13px;min-width:0}
+.state-machine-card.down{opacity:.5}
+.state-machine-card h3{font-size:13px;color:#3d6b57;margin-bottom:4px;display:flex;justify-content:space-between;gap:8px}
+.state-machine-meta{font-size:10px;color:#999;margin-bottom:8px}
+.state-machine-table{width:100%;box-shadow:none;margin:0;font-family:monospace;font-size:11px;table-layout:fixed}
+.state-machine-table td{padding:5px 6px;overflow-wrap:anywhere}
+.state-machine-table td:first-child{width:42%;color:#666;font-weight:600}
+.state-machine-empty{font-size:11px;color:#aaa;padding:8px 0}
+@media(max-width:640px){.measurement-report{padding:16px}.report-heading{flex-direction:column}.report-metric{padding:16px}.report-throughput{font-size:2.2rem}}
+.presentation-flow{display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;margin:0 24px 16px;padding:14px;background:#fff;border:1px solid #e8e6e1;border-radius:8px;font-size:13px;color:#555}.presentation-flow strong{color:#3d6b57}.flow-arrow{color:#bbb}.compact-actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px;padding:0 24px 16px}.compact-card{background:#fff;border:1px solid #e8e6e1;border-radius:8px;padding:14px}.compact-card h3{font-size:13px;color:#3d6b57;margin-bottom:5px}.compact-card p{font-size:11px;color:#777;line-height:1.5;margin-bottom:9px}.state-columns{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;padding:16px 24px 10px}.state-column{background:#fff;border:1px solid #e8e6e1;border-radius:8px;padding:14px}.state-column h2{font-size:13px;color:#3d6b57;margin-bottom:8px}.state-column p{font-size:11px;color:#777;line-height:1.55;margin-bottom:8px}.scope-table td:first-child{font-weight:600;color:#444}.status-done{color:#3d6b57;font-weight:700}.status-scope{color:#9a6a4a;font-weight:700}@media(max-width:800px){.state-columns{grid-template-columns:1fr}}
 """
 
 def nav_html(active=""):
     items = [
-        ("Dashboard", "/", "home"),
-        ("Unit tests", "/test/unit/view", "unit"),
-        ("Crash test", "/test/crash/view", "crash"),
-        ("Partition test", "/test/partition/view", "partition"),
-        ("Full restart", "/test/restart/view", "restart"),
-        ("Measurements", "/test/measure/view", "measure"),
-        ("Raft state", "/raft-state", "state"),
-        ("Coverage", "/coverage", "coverage"),
-        ("Event log", "/logs/page/1", "logs"),
+        ("Overview", "/", "home"),
+        ("Live Demo", "/demo", "demo"),
+        ("Raft State", "/raft-state", "state"),
+        ("Timeline & Measurements", "/observe", "observe"),
+        ("Scope", "/scope", "scope"),
     ]
     return "".join(
         f'<a href="{href}" class="{"active" if k==active else ""}">{label}</a>'
@@ -261,7 +296,7 @@ def page_wrap(title, body, active="", refresh=0):
     now = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
     return (
         f'<!DOCTYPE html><html><head><meta charset="utf-8">{meta}'
-        f'<title>RaftLab — {title}</title><style>{CSS}</style></head><body>'
+        f'<title>RaftLab - {title}</title><style>{CSS}</style></head><body>'
         f'<header><div class="brand"><h1>RaftLab</h1><span class="subtitle">Instrumented Raft consensus demo</span></div>'
         f'<nav>{nav_html(active)}</nav>'
         f'<div class="header-tools"><span class="ts">{now}</span>'
@@ -269,6 +304,70 @@ def page_wrap(title, body, active="", refresh=0):
         + body
         + '</body></html>'
     )
+
+def read_results():
+    path = os.path.join(APP_DIR, "results.json")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def extract_measurement_fragment(document: str):
+    match = re.search(
+        r'(<main\s+id=["\']measurement-report["\'][\s\S]*?</main>)',
+        document,
+        flags=re.IGNORECASE,
+    )
+    return match.group(1) if match else None
+
+
+def read_measurement_fragment():
+    path = os.path.join(APP_DIR, "report.html")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return extract_measurement_fragment(handle.read())
+    except OSError:
+        return None
+
+
+def latest_measurements_card():
+    data = read_results()
+    if not data:
+        return (
+            '<div class="latest-measurements"><div class="latest-measurements-head">'
+            '<h3>Latest measurements</h3><a class="btn" href="/measurements">Open measurements</a></div>'
+            '<div style="font-size:12px;color:#888">No report generated yet. Run the measurement suite from the Measurements page.</div></div>'
+        )
+    metrics = data.get("metrics", {})
+    def show(metric, field, suffix):
+        value = metrics.get(metric, {}).get(field)
+        return f"{value:.1f} {suffix}" if isinstance(value, (int, float)) else "-"
+    generated = escape(str(data.get("generated_at", "unknown")))
+    items = [
+        ("Election mean", show("m1_election", "mean", "ms")),
+        ("Write mean", show("m2_write_latency", "mean", "ms")),
+        ("Throughput", show("m3_throughput", "ops_s", "writes/s")),
+        ("Follower rejoin", show("m4_rejoin", "rejoin_ms", "ms")),
+        ("Partition recovery", show("m5_partition", "election_ms", "ms")),
+        ("Full restart", show("m6_full_restart", "recovery_ms", "ms")),
+    ]
+    cards = "".join(
+        f'<div class="latest-metric"><span>{escape(label)}</span><strong>{escape(value)}</strong></div>'
+        for label, value in items
+    )
+    return (
+        '<div class="latest-measurements"><div class="latest-measurements-head">'
+        f'<div><h3>Latest measurements</h3><div style="font-size:10px;color:#aaa">Generated {generated}</div></div>'
+        '<a class="btn primary" href="/measurements">Open visual report</a></div>'
+        f'<div class="latest-metric-grid">{cards}</div></div>'
+    )
+
 
 def event_rows(events):
     rows = []
@@ -306,11 +405,11 @@ def cluster_summary(statuses):
     term = max(terms) if terms else "?"
 
     if len(available) < quorum:
-        state, css = "UNAVAILABLE — no quorum", "unavailable"
+        state, css = "UNAVAILABLE - no quorum", "unavailable"
     elif len(leaders) != 1:
-        state, css = "ELECTING — quorum available", "degraded"
+        state, css = "ELECTING - quorum available", "degraded"
     elif len(available) < total:
-        state, css = "DEGRADED — quorum available", "degraded"
+        state, css = "DEGRADED - quorum available", "degraded"
     else:
         state, css = "HEALTHY", ""
 
@@ -328,178 +427,216 @@ def cluster_summary(statuses):
 async def dashboard():
     statuses = await all_statuses()
     cards = []
-    for s in statuses:
-        role = s.get("role", "?") if s.get("ok") else "down"
-        color = ROLE_COLOR.get(role,"#888")
-        down_cls = "" if s.get("ok") else " down"
+    for status in statuses:
+        role = status.get("role", "?") if status.get("ok") else "down"
+        color = ROLE_COLOR.get(role, "#888")
+        down_cls = "" if status.get("ok") else " down"
         cards.append(
             f'<div class="node-card{down_cls}">'
-            f'<div class="node-name">{escape(str(s["node_id"]))}</div>'
-            f'<div><span class="badge" style="background:{color}">{role}</span></div>'
-            f'<div class="meta">term <span>{s.get("term","?")}</span><br>'
-            f'leader <span>{s.get("leader_id","?")}</span><br>'
-            f'last log <span>{s.get("last_log_index","?")}</span> (t={s.get("last_log_term","?")})<br>'
-            f'committed <span>{s.get("commit_index","?")}</span><br>'
-            f'applied <span>{s.get("last_applied","?")}</span></div></div>'
+            f'<div class="node-name">{escape(str(status["node_id"]))}</div>'
+            f'<div><span class="badge" style="background:{color}">{escape(str(role))}</span></div>'
+            f'<div class="meta">term <span>{status.get("term", "?")}</span><br>'
+            f'leader <span>{status.get("leader_id", "?")}</span><br>'
+            f'commit <span>{status.get("commit_index", "?")}</span><br>'
+            f'applied <span>{status.get("last_applied", "?")}</span><br>'
+            f'last log <span>{status.get("last_log_index", "?")}</span></div></div>'
         )
-
-    all_ev = read_all_events()
-    signal = [e for e in all_ev if e.get("event_type") not in NOISE]
-    total_pages = max(1, (len(signal)+49)//50)
-    next_page = f'<a href="/logs/page/2" class="btn">Next page</a>' if total_pages > 1 else ""
-
-    wal_cards = []
-    for nid in NODE_URLS:
-        wal = read_wal(nid)
-        hs = wal["hard_state"]
-        entries = wal["log_entries"]
-        hs_html = f"term={hs.get('term','?')}  voted_for={hs.get('voted_for','?')}"
-        entry_rows = "".join(
-            f'<div class="wal-entry">#{e.get("index","?")} t={e.get("term","?")} {json.dumps(e.get("command",{}))}</div>'
-            for e in reversed(entries)
-        ) or "<div style='color:#aaa'>empty</div>"
-        wal_cards.append(
-            f'<div class="wal-card"><h3>{nid}</h3>'
-            f'<div class="wal-entry" style="color:#3d6b57;margin-bottom:6px">{hs_html}</div>'
-            f'{entry_rows}</div>'
-        )
-
-    node_list_json = json.dumps(list(NODE_URLS.keys()))
 
     body = (
-        cluster_summary(statuses)
-        + f'<div class="grid">{"".join(cards)}</div>'
-        + '<div class="section"><h2>Guided demo scenarios</h2></div>'
-        + '<div class="scenario-grid">'
-        + '<div class="scenario-card"><h3>1 — Normal replication</h3><p>Write through the leader and verify that every active node applies the same committed value.</p><button class="primary" onclick="consistencyCheck()">Run scenario</button></div>'
-        + '<div class="scenario-card"><h3>2 — Leader crash</h3><p>Kill the current leader, observe a higher-term election, and verify that committed data survives.</p><a class="btn primary" href="/test/crash/view">Open scenario</a></div>'
-        + '<div class="scenario-card"><h3>3 — Network partition</h3><p>Isolate the leader. The majority side elects a replacement while the minority cannot commit.</p><a class="btn primary" href="/test/partition/view">Open scenario</a></div>'
-        + '<div class="scenario-card"><h3>4 — Follower catch-up</h3><p>Stop a follower, commit writes on the majority, restart it, and wait until it applies the latest value.</p><button onclick="act(\'catchup\')">Run scenario</button></div>'
-        + '<div class="scenario-card"><h3>5 — Duplicate client retry</h3><p>Send the same client ID and request sequence twice. The second request returns the cached result without a second state-machine execution.</p><button onclick="act(\'duplicate\')">Run scenario</button></div>'
-        + '<div class="scenario-card"><h3>6 — Full-cluster restart</h3><p>Commit a value, restart all Raft nodes, elect a new leader, and rebuild the KV state from durable WAL.</p><a class="btn primary" href="/test/restart/view">Open scenario</a></div>'
-        + '</div>'
-        + '<div class="section"><h2>Cluster actions</h2></div>'
-        '<div class="actions">'
-        '<div><div class="btn-label">Fault injection</div>'
-        '<div class="btn-desc">Kill or partition the current leader to trigger a re-election. Heal reconnects isolated nodes.</div>'
-        '<div class="btn-group">'
-        '<button onclick="act(\'crash\')">Kill leader</button>'
-        '<button onclick="act(\'partition\')">Partition leader</button>'
-        '<button onclick="act(\'heal\')">Heal partition</button>'
-        '<button onclick="act(\'no-quorum\')">Demonstrate no quorum</button>'
-        '<button class="danger" onclick="restartAll()">Restart all stopped</button>'
-        '</div></div>'
-        '<div><div class="btn-label">KV store</div>'
-        '<div class="btn-desc">Write a timestamped value to the leader, then read it back from all nodes to verify replication.</div>'
-        '<div class="btn-group">'
-        '<button onclick="act(\'write\')">Write test key</button>'
-        '<button onclick="act(\'read\')">Read from all nodes</button>'
-        '<button class="primary" onclick="consistencyCheck()">Consistency check</button>'
-        '</div></div>'
-        '<div><div class="btn-label">Tests and measurements</div>'
-        '<div class="btn-desc">Run automated checks for protocol rules, leader failure, network partition, and measured cluster behaviour.</div>'
-        '<div class="btn-group">'
-        '<a href="/test/unit/view" class="btn primary">Unit tests</a>'
-        '<a href="/test/crash/view" class="btn primary">Crash test</a>'
-        '<a href="/test/partition/view" class="btn primary">Partition test</a>'
-        '<a href="/test/restart/view" class="btn primary">Full restart</a>'
-        '<a href="/test/measure/view" class="btn primary">Measurements</a>'
-        '<a href="/raft-state" class="btn">Raft state guide</a>'
-        '<a href="/coverage" class="btn">Coverage</a>'
-        '<button class="danger" onclick="clearLogs()">Clear display logs</button>'
-        '</div></div></div>'
-        '<div id="result"></div>'
-        '<div class="section">'
-        f'<h2>Event log — signal events &nbsp;<span style="font-weight:400;color:#bbb">page 1 of {total_pages}</span></h2>'
-        + event_table(event_rows(signal[:50]))
-        + f'<div class="pagination"><span>{len(signal)} signal events</span>{next_page}</div>'
+        '<div class="info-grid">'
+        '<div class="info-card"><h3>RaftLab</h3>'
+        '<p>An instrumented implementation of core Raft around a replicated key-value state machine.</p>'
+        '<p style="margin-top:7px"><strong>Presentation route:</strong> observe the cluster, perform a write, introduce a failure, inspect internal state, then review measurements and scope.</p></div>'
+        '<div class="info-card"><h3>Core idea</h3>'
+        '<p>Raft reaches consensus on one ordered replicated log. Every node applies the same committed commands in the same order and therefore reaches the same state.</p></div>'
         '</div>'
-        '<div class="section"><h2>Persistent Raft state (WAL)</h2>'
-        '<div class="btn-desc">Durable current term, vote, and replicated log entries used to recover after a node restart.</div></div>'
-        '<div class="legend"><strong>currentTerm</strong>: latest term remembered after restart &nbsp; | &nbsp; '
-        '<strong>votedFor</strong>: candidate already voted for in that term &nbsp; | &nbsp; '
-        '<strong>log entry</strong>: persistent state-machine command. An entry may be replicated before it becomes committed and applied.</div>'
-        f'<div class="wal-grid">{"".join(wal_cards)}</div>'
-        f"""<script>
-const el=()=>document.getElementById('result');
-async function act(cmd){{
-  el().style.display='block';el().textContent='Running '+cmd+'...';
-  try{{
-    const r=await fetch('/action/'+cmd,{{method:'POST'}});
-    el().textContent=await r.text();
-  }}catch(e){{el().textContent='Action failed: '+e;}}
-}}
-async function restartAll(){{
-  el().style.display='block';el().textContent='Restarting...';
-  const nodes={node_list_json};const out=[];
-  for(const n of nodes){{const r=await fetch('/action/restart/'+n,{{method:'POST'}});out.push(await r.text());}}
-  el().textContent=out.join('\\n');
-}}
-async function consistencyCheck(){{
-  el().style.display='block';el().textContent='Running consistency check...';
-  const r=await fetch('/action/consistency',{{method:'POST'}});
-  const d=await r.json();el().textContent=d.output;
-}}
-async function clearLogs(){{
-  if(!confirm('Clear instrumentation logs only? Persistent WAL state will not be deleted.')) return;
-  el().style.display='block';
-  const r=await fetch('/action/clear-logs',{{method:'POST'}});
-  el().textContent=await r.text();
-}}
-</script>"""
+        '<div class="presentation-flow"><strong>Election</strong><span class="flow-arrow">→</span>'
+        '<strong>Replication</strong><span class="flow-arrow">→</span>'
+        '<strong>Commit</strong><span class="flow-arrow">→</span>'
+        '<strong>Apply</strong><span class="flow-arrow">→</span>'
+        '<strong>Recovery</strong></div>'
+        + cluster_summary(statuses)
+        + '<div class="section"><h2>Live cluster</h2></div>'
+        + f'<div class="grid">{"".join(cards)}</div>'
+        + '<div class="compact-actions">'
+        '<div class="compact-card"><h3>1 - Demonstrate consensus</h3><p>Write through the leader and verify that all nodes apply the same committed value.</p><a class="btn primary" href="/demo">Open Live Demo</a></div>'
+        '<div class="compact-card"><h3>2 - Explain the implementation</h3><p>Inspect persistent, volatile, and leader-only state from Figure 2.</p><a class="btn" href="/raft-state">Open Raft State</a></div>'
+        '<div class="compact-card"><h3>3 - Evaluate behavior</h3><p>Review protocol events and measured election, write, recovery, and partition behavior.</p><a class="btn" href="/observe">Open Timeline & Measurements</a></div>'
+        '</div>'
     )
-    return page_wrap("Dashboard", body, "home")
+    return page_wrap("Overview", body, "home")
+
+
+@app.get("/demo", response_class=HTMLResponse)
+async def live_demo_page():
+    body = (
+        '<div class="info-grid">'
+        '<div class="info-card"><h3>Live Demo</h3><p>Use these scenarios in order. Start with a normal write, then demonstrate failure and recovery.</p></div>'
+        '<div class="info-card"><h3>Paper map</h3><p>Leader election §5.2 · Log replication §5.3 · Safety §5.4 · Client interaction §8</p></div>'
+        '</div>'
+        '<div class="compact-actions">'
+        '<div class="compact-card"><h3>1 - Normal replication</h3><p>Create one command through the leader and verify application on all nodes.</p><button class="primary" onclick="consistencyCheck()">Run consistency check</button></div>'
+        '<div class="compact-card"><h3>2 - Leader crash</h3><p>Kill the leader and observe a higher-term election without losing committed data.</p><a class="btn primary" href="/test/crash/view">Open crash scenario</a></div>'
+        '<div class="compact-card"><h3>3 - Follower catch-up</h3><p>Stop one follower, commit new entries, restart it, and observe AppendEntries backfill.</p><button onclick="act(&quot;catchup&quot;)">Run catch-up</button></div>'
+        '<div class="compact-card"><h3>4 - Network partition</h3><p>Isolate the leader. The majority elects a replacement; the minority cannot commit.</p><a class="btn" href="/test/partition/view">Open partition scenario</a></div>'
+        '<div class="compact-card"><h3>5 - Full restart</h3><p>Restart every node and rebuild the state machine from durable Raft state.</p><a class="btn" href="/test/restart/view">Open restart scenario</a></div>'
+        '<div class="compact-card"><h3>6 - Duplicate retry</h3><p>Repeat one client request ID and verify exactly-once state-machine execution.</p><button onclick="act(&quot;duplicate&quot;)">Run duplicate retry</button></div>'
+        '</div>'
+        '<div class="section"><h2>Manual controls</h2></div>'
+        '<div class="actions"><div class="btn-group">'
+        '<button onclick="act(&quot;write&quot;)">Write test key</button>'
+        '<button onclick="act(&quot;read&quot;)">Read local state</button>'
+        '<button onclick="act(&quot;crash&quot;)">Kill leader</button>'
+        '<button onclick="act(&quot;partition&quot;)">Partition leader</button>'
+        '<button onclick="act(&quot;heal&quot;)">Heal partition</button>'
+        '<button onclick="act(&quot;no-quorum&quot;)">Demonstrate no quorum</button>'
+        '</div></div><div id="result"></div>'
+        '<script>'
+        'const el=()=>document.getElementById("result");'
+        'async function act(cmd){el().style.display="block";el().textContent="Running "+cmd+"...";try{const r=await fetch("/action/"+cmd,{method:"POST"});el().textContent=await r.text();}catch(e){el().textContent="Action failed: "+e;}}'
+        'async function consistencyCheck(){el().style.display="block";el().textContent="Running consistency check...";const r=await fetch("/action/consistency",{method:"POST"});const d=await r.json();el().textContent=d.output;}'
+        '</script>'
+    )
+    return page_wrap("Live Demo", body, "demo")
+
 
 @app.get("/raft-state", response_class=HTMLResponse)
 async def raft_state_page():
     statuses = await all_statuses()
-    leader = next((s for s in statuses if s.get("ok") and s.get("role") == "leader"), None)
+    leader = next((item for item in statuses if item.get("ok") and item.get("role") == "leader"), None)
     leader_maps = "No leader available."
     if leader:
         leader_maps = (
             f"nextIndex = {escape(json.dumps(leader.get('next_index', {}), sort_keys=True))}\n"
             f"matchIndex = {escape(json.dumps(leader.get('match_index', {}), sort_keys=True))}"
         )
-    body = (
-        '<div class="info-grid">'
-        '<div class="info-card"><h3>currentTerm — persistent</h3><p>Raft logical clock. A higher term makes a stale leader or candidate step down.</p></div>'
-        '<div class="info-card"><h3>votedFor — persistent</h3><p>The candidate already voted for in the current term. Persisting it prevents two votes in one term after a crash.</p></div>'
-        '<div class="info-card"><h3>log[] — persistent</h3><p>The ordered state-machine commands. Consensus agrees on this sequence, not directly on the final dictionary values.</p></div>'
-        '<div class="info-card"><h3>commitIndex — volatile in the paper</h3><p>Highest entry known to be committed. RaftLab also persists the committed prefix so a complete cluster restart can rebuild safely.</p></div>'
-        '<div class="info-card"><h3>lastApplied — volatile</h3><p>Highest committed entry already executed by the local KV state machine. It may briefly lag behind commitIndex.</p></div>'
-        '<div class="info-card"><h3>nextIndex[] — leader only</h3><p>Next log index the leader will send to each follower. It is decremented after a consistency failure.</p></div>'
-        '<div class="info-card"><h3>matchIndex[] — leader only</h3><p>Highest entry known to be replicated on each follower. The leader uses these values to detect a quorum.</p></div>'
-        '<div class="info-card"><h3>Client sessions</h3><p>Latest request sequence and cached response per client. Rebuilt by replaying committed commands after restart.</p></div>'
-        f'<div class="info-card"><h3>Current leader replication state</h3><div class="codebox">{leader_maps}</div></div>'
-        '</div>'
-    )
-    return page_wrap("Raft state", body, "state")
 
-@app.get("/coverage", response_class=HTMLResponse)
-async def coverage_page():
-    implemented = [
-        "Leader election and randomized timeouts", "One vote per term with durable votedFor",
-        "RequestVote log freshness restriction", "AppendEntries heartbeat and replication",
-        "Conflicting-log truncation and follower catch-up", "Quorum commitment with current-term guard",
-        "Apply-after-commit state machine", "Leader crash and follower rejoin",
-        "Network partition / loss-of-quorum behavior", "WAL durability and full-cluster restart recovery",
-        "Linearizable leader reads", "Duplicate client retry deduplication", "Structured JSON instrumentation",
-    ]
-    limitations = [
-        "Dynamic membership / joint consensus", "Snapshots and InstallSnapshot RPC",
-        "Log compaction", "Byzantine failures", "Exhaustive model checking of all interleavings",
-        "Production authentication, encryption, and operational hardening",
-    ]
+    wal_cards = []
+    for node_id in NODE_URLS:
+        wal = read_wal(node_id)
+        hard_state = wal["hard_state"]
+        entries = wal["log_entries"]
+        entry_rows = "".join(
+            f'<div class="wal-entry">#{entry.get("index", "?")} t={entry.get("term", "?")} {escape(json.dumps(entry.get("command", {})))}</div>'
+            for entry in reversed(entries)
+        ) or '<div style="color:#aaa">empty</div>'
+        wal_cards.append(
+            f'<div class="wal-card"><h3>{escape(node_id)}</h3>'
+            f'<div class="wal-entry" style="color:#3d6b57;margin-bottom:6px">'
+            f'term={hard_state.get("term", "?")} votedFor={hard_state.get("voted_for", "?")}</div>{entry_rows}</div>'
+        )
+
+    active_stores = [item.get("state_machine", {}) for item in statuses if item.get("ok")]
+    stores_identical = bool(active_stores) and all(store == active_stores[0] for store in active_stores[1:])
+    if not active_stores:
+        convergence_text = "No active node state machines are currently available."
+        convergence_class = " mismatch"
+    elif stores_identical:
+        convergence_text = f"All {len(active_stores)} active nodes currently expose identical applied state."
+        convergence_class = ""
+    else:
+        convergence_text = "Mismatch detected: active nodes do not currently expose identical applied state."
+        convergence_class = " mismatch"
+
+    state_machine_cards = []
+    for item in statuses:
+        node_id = escape(str(item.get("node_id", "?")))
+        role = escape(str(item.get("role", "down")))
+        applied = escape(str(item.get("last_applied", "?")))
+        store = item.get("state_machine", {}) if item.get("ok") else {}
+        down_class = "" if item.get("ok") else " down"
+        if store:
+            rows = "".join(
+                f'<tr><td>{escape(str(key))}</td><td>{escape(str(value))}</td></tr>'
+                for key, value in sorted(store.items(), key=lambda pair: str(pair[0]))
+            )
+            store_html = f'<table class="state-machine-table"><tbody>{rows}</tbody></table>'
+        else:
+            message = "empty" if item.get("ok") else "node unavailable"
+            store_html = f'<div class="state-machine-empty">{message}</div>'
+        state_machine_cards.append(
+            f'<div class="state-machine-card{down_class}"><h3><span>{node_id}</span><span>{role}</span></h3>'
+            f'<div class="state-machine-meta">lastApplied: {applied} · keys: {len(store)}</div>{store_html}</div>'
+        )
+
     body = (
-        '<div class="info-grid">'
-        '<div class="info-card"><h3 class="good">Implemented and demonstrated</h3><ul>'
-        + ''.join(f'<li>✓ {escape(item)}</li>' for item in implemented) + '</ul></div>'
-        '<div class="info-card"><h3 class="limit">Explicitly outside scope</h3><ul>'
-        + ''.join(f'<li>• {escape(item)}</li>' for item in limitations) + '</ul></div>'
-        '<div class="info-card"><h3>Safe viva answer</h3><p>This implementation covers the safety-critical corner cases of core Raft, but it does not claim exhaustive verification of every possible timing interleaving or the optional membership and snapshot extensions.</p></div>'
+        '<div class="info-grid"><div class="info-card"><h3>Raft Internal State</h3>'
+        '<p>Organized exactly as Figure 2: persistent state, volatile state, and leader-only replication state.</p></div>'
+        '<div class="info-card"><h3>Key distinction</h3><p><strong>commitIndex</strong> means safe through quorum; <strong>lastApplied</strong> means already executed by the local state machine.</p></div></div>'
+        '<div class="state-columns">'
+        '<div class="state-column"><h2>Persistent</h2><p><strong>currentTerm</strong> - logical clock.</p><p><strong>votedFor</strong> - one durable vote per term.</p><p><strong>log[]</strong> - ordered commands.</p></div>'
+        '<div class="state-column"><h2>Volatile</h2><p><strong>commitIndex</strong> - highest committed entry.</p><p><strong>lastApplied</strong> - highest entry applied to KV state.</p></div>'
+        '<div class="state-column"><h2>Leader-only</h2><p><strong>nextIndex[]</strong> - next entry to send per follower.</p><p><strong>matchIndex[]</strong> - highest replicated entry per follower.</p><div class="codebox">'+leader_maps+'</div></div>'
         '</div>'
+        '<div class="section"><h2>Persistent state on disk (WAL)</h2></div>'
+        '<div class="legend"><strong>Purpose:</strong> preserve currentTerm, votedFor, and log entries across crashes. The state machine can be rebuilt by replaying committed commands.</div>'
+        f'<div class="wal-grid">{"".join(wal_cards)}</div>'
+        '<div class="section"><h2>Applied state machines</h2></div>'
+        '<div class="legend"><strong>Purpose:</strong> show the final local KV state produced after committed log entries are applied. Active nodes should eventually converge to identical contents.</div>'
+        f'<div class="state-machine-summary{convergence_class}"><strong>State machine convergence:</strong> {escape(convergence_text)}</div>'
+        f'<div class="state-machine-grid">{"".join(state_machine_cards)}</div>'
     )
-    return page_wrap("Coverage", body, "coverage")
+    return page_wrap("Raft State", body, "state")
+
+
+@app.get("/scope", response_class=HTMLResponse)
+@app.get("/coverage", response_class=HTMLResponse)
+async def scope_page():
+    rows = [
+        ("Leader election", "C1", "§5.2", "Done"),
+        ("Log replication", "C2", "§5.3", "Done"),
+        ("Leader crash recovery", "C3", "§5.2–§5.4", "Done"),
+        ("Structured instrumentation", "C4", "Implementation", "Done"),
+        ("Follower crash and rejoin", "S1", "§5.3 / §5.5", "Done"),
+        ("Write-ahead persistence", "S2", "Figure 2", "Done"),
+        ("Protocol timeline", "S3", "Implementation", "Done"),
+        ("Network partition", "S4", "§5 safety/availability", "Done"),
+        ("Current-term commit guard", "Beyond proposal", "§5.4.2", "Done"),
+        ("Linearizable reads", "Beyond proposal", "§8", "Done"),
+        ("Duplicate request handling", "Beyond proposal", "§8", "Done"),
+        ("Full-cluster restart", "Beyond proposal", "Figure 2", "Done"),
+        ("Dynamic membership", "Not planned", "§6", "Out of scope"),
+        ("Snapshots / log compaction", "Not planned", "§7", "Out of scope"),
+        ("Byzantine failures", "Not planned", "-", "Out of scope"),
+    ]
+    table_rows = "".join(
+        f'<tr><td>{escape(item)}</td><td>{escape(proposal)}</td><td>{escape(paper)}</td>'
+        f'<td class="{"status-done" if status == "Done" else "status-scope"}">{escape(status)}</td></tr>'
+        for item, proposal, paper, status in rows
+    )
+    body = (
+        '<div class="info-grid"><div class="info-card"><h3>Scope</h3>'
+        '<p>One compact comparison of the original proposal, the Raft paper, and the final implementation.</p></div>'
+        '<div class="info-card"><h3>Final position</h3><p>All committed goals and all four stretch goals were completed. Optional membership and snapshot extensions remain explicitly outside scope.</p></div></div>'
+        '<div class="section"><h2>Proposal, paper, and final status</h2>'
+        '<table class="scope-table"><thead><tr><th>Capability</th><th>Proposal</th><th>Paper</th><th>Status</th></tr></thead>'
+        f'<tbody>{table_rows}</tbody></table></div>'
+    )
+    return page_wrap("Scope", body, "scope")
+
+
+@app.get("/observe", response_class=HTMLResponse)
+async def observe_page():
+    events = [event for event in read_all_events() if event.get("event_type") not in NOISE]
+    fragment = read_measurement_fragment()
+    report = fragment or (
+        '<div class="measure-empty"><h2>No measurement report yet</h2>'
+        '<p>Generate M1–M6 from the Measurements runner.</p>'
+        '<a class="btn primary" href="/measurements">Open measurement runner</a></div>'
+    )
+    body = (
+        '<div class="info-grid"><div class="info-card"><h3>Timeline & Measurements</h3>'
+        '<p>First observe qualitative protocol events, then review quantitative behavior under failures.</p></div>'
+        '<div class="info-card"><h3>Suggested narration</h3><p>Election → AppendEntries → commit → apply → failure → recovery.</p></div></div>'
+        '<div class="section"><h2>Recent protocol events</h2>'
+        + event_table(event_rows(events[:30]))
+        + '<div class="pagination"><a class="btn" href="/logs/page/1">Open full timeline</a>'
+        '<a class="btn primary" href="/measurements">Run or refresh measurements</a></div></div>'
+        '<div class="section"><h2>Latest visual measurement report</h2></div>'
+        + report
+    )
+    return page_wrap("Timeline & Measurements", body, "observe")
+
 
 @app.get("/logs/page/{page}", response_class=HTMLResponse)
 async def logs_page(page: int = 1):
@@ -514,16 +651,54 @@ async def logs_page(page: int = 1):
     next_link = f'<a href="/logs/page/{page+1}" class="btn">Next</a>' if page < total_pages else ""
     body = (
         '<div class="section" style="margin-top:16px">'
-        f'<h2>Event log — page {page} of {total_pages} &nbsp;'
+        f'<h2>Event log - page {page} of {total_pages} &nbsp;'
         f'<span style="font-weight:400;color:#bbb">{total} total</span></h2>'
         + event_table(event_rows(page_events))
         + f'<div class="pagination">{prev_link}<span>Page {page} of {total_pages}</span>{next_link}</div>'
         '</div>'
     )
-    return page_wrap(f"Event log — page {page}", body, "logs")
+    return page_wrap(f"Protocol Timeline - page {page}", body, "observe")
+
+@app.get("/measurements", response_class=HTMLResponse)
+async def measurements_page():
+    fragment = read_measurement_fragment()
+    if fragment:
+        report_content = fragment
+    else:
+        report_content = (
+            '<div class="measure-empty"><h2>No visual measurement report yet</h2>'
+            '<p>Run the live suite to measure elections, client writes, throughput, follower catch-up, '
+            'partition recovery, and full-cluster restart recovery.</p>'
+            '<button class="primary" onclick="runMeasurements()">Run measurements</button></div>'
+        )
+    body = (
+        '<div class="measure-runbar">'
+        '<button class="primary" onclick="runMeasurements()">Run / refresh measurements</button>'
+        '<a class="btn" href="/report" target="_blank">Open standalone report</a>'
+        '<span class="hint">This performs controlled crash, partition, rejoin, and restart experiments. Nodes are restored automatically.</span>'
+        '</div>'
+        '<div style="padding:10px 24px 0"><div id="test-status"></div>'
+        '<pre class="output" id="output" style="display:none"></pre></div>'
+        '<div id="native-report">' + report_content + '</div>'
+        '<script>'
+        'async function runMeasurements(){'
+        'const st=document.getElementById("test-status");'
+        'const out=document.getElementById("output");'
+        'st.className="st-running";st.textContent="Running M1-M6 against the live cluster...";'
+        'out.style.display="block";out.textContent="Please wait. Fault-injection scenarios may take several minutes.";'
+        'try{const response=await fetch("/test/measure",{method:"POST"});const result=await response.json();'
+        'st.className="st-"+result.status;st.textContent=result.status.toUpperCase();out.textContent=result.output||"(no output)";'
+        'if(result.report_generated){location.reload();}}catch(error){st.className="st-failed";st.textContent="FAILED";out.textContent=String(error);}'
+        '}'
+        '</script>'
+    )
+    return page_wrap("Measurements", body, "observe")
+
 
 @app.get("/test/{name}/view", response_class=HTMLResponse)
 async def test_view(name: str):
+    if name == "measure":
+        return HTMLResponse('<meta http-equiv="refresh" content="0;url=/measurements">')
     info = TEST_INFO.get(name)
     if not info:
         return "<html><body>Unknown test.</body></html>"
@@ -588,12 +763,22 @@ async def run_restart():
 
 @app.post("/test/measure")
 async def run_measure():
-    results_path = "/app/results.json"
-    report_path = "/app/report.html"
-    result = run_script_sync(os.path.join(APP_DIR, "scripts", "measure_simple.py"), extra_args=["--json", results_path])
+    results_path = os.path.join(APP_DIR, "results.json")
+    report_path = os.path.join(APP_DIR, "report.html")
+    result = run_script_sync(
+        os.path.join(APP_DIR, "scripts", "measure_simple.py"),
+        extra_args=["--json", results_path],
+    )
+    report_generated = False
+    generator_output = ""
     if os.path.exists(results_path):
-        run_script_sync(os.path.join(APP_DIR, "scripts", "generate_report.py"), extra_args=[results_path, "--out", report_path])
-    return JSONResponse(result)
+        generated = run_script_sync(
+            os.path.join(APP_DIR, "scripts", "generate_report.py"),
+            extra_args=[results_path, "--out", report_path],
+        )
+        generator_output = generated.get("output", "")
+        report_generated = generated.get("status") == "done" and os.path.exists(report_path)
+    return JSONResponse({**result, "report_generated": report_generated, "generator_output": generator_output})
 
 @app.post("/action/crash")
 async def action_crash():
@@ -617,7 +802,7 @@ async def action_heal():
     for nid in NODE_URLS:
         state = docker_cmd(["inspect","--format","{{.State.Running}}",nid])
         if state.strip() != "true":
-            results.append(f"{nid}: not running — use Restart all stopped")
+            results.append(f"{nid}: not running - use Restart all stopped")
             continue
         r = docker_cmd(["network","connect",NETWORK,nid])
         results.append(f"{nid}: {'connected' if 'already exists' in r or r in ('ok','') else r}")
