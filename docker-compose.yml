@@ -1,5 +1,3 @@
-version: "3.9"
-
 x-cluster: &cluster
   '[{"id":"node1","url":"http://node1:8000"},{"id":"node2","url":"http://node2:8000"},{"id":"node3","url":"http://node3:8000"},{"id":"node4","url":"http://node4:8000"},{"id":"node5","url":"http://node5:8000"}]'
 
@@ -17,6 +15,8 @@ services:
     ports:
       - "8001:8000"
     restart: always
+    networks:
+      - raftnet
 
   node2:
     build: .
@@ -31,6 +31,8 @@ services:
     ports:
       - "8002:8000"
     restart: always
+    networks:
+      - raftnet
 
   node3:
     build: .
@@ -45,6 +47,8 @@ services:
     ports:
       - "8003:8000"
     restart: always
+    networks:
+      - raftnet
 
   node4:
     build: .
@@ -59,6 +63,8 @@ services:
     ports:
       - "8004:8000"
     restart: always
+    networks:
+      - raftnet
 
   node5:
     build: .
@@ -73,6 +79,8 @@ services:
     ports:
       - "8005:8000"
     restart: always
+    networks:
+      - raftnet
 
 
   dashboard:
@@ -80,7 +88,8 @@ services:
     container_name: dashboard
     command: python dashboard.py
     environment:
-      CLUSTER: '[{"id":"node1","url":"http://node1:8000"},{"id":"node2","url":"http://node2:8000"},{"id":"node3","url":"http://node3:8000"},{"id":"node4","url":"http://node4:8000"},{"id":"node5","url":"http://node5:8000"}]'
+      CLUSTER: *cluster
+      RAFT_NETWORK: raftlab_default
       LOG_FILE: /logs/dashboard.log
     volumes:
       - logs:/logs
@@ -92,6 +101,14 @@ services:
       - node1
       - node2
       - node3
+      - node4
+      - node5
+    networks:
+      - raftnet
 
 volumes:
   logs:
+
+networks:
+  raftnet:
+    name: raftlab_default

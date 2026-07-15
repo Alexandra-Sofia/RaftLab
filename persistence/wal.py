@@ -94,11 +94,13 @@ class WAL:
     # Hard state
     # ------------------------------------------------------------------
 
-    def save_hard_state(self, term: int, voted_for) -> None:
+    def save_hard_state(self, term: int, voted_for, commit_index: int = 0) -> None:
         """
-        Atomically persist current_term and voted_for (Figure 2, §5.1).
+        Atomically persist current_term, voted_for, and the latest known commit index.
 
-        These are the two non-log persistent fields from Figure 2.
+        currentTerm and votedFor are required persistent Raft state. commitIndex is
+        persisted as an implementation extension so the state machine can be
+        rebuilt safely after a full-cluster restart.
         Must be called before responding to any RPC that changes them —
         specifically: on every term increment (§5.1), every vote grant
         (§5.2), and every step-down triggered by a higher term (§5.1).
@@ -110,9 +112,10 @@ class WAL:
 
         :param term: Current Raft term.
         :param voted_for: Node ID voted for this term, or None.
+        :param commit_index: Highest log index known to be committed.
         """
         tmp  = self._hard_state_path() + ".tmp"
-        data = json.dumps({"term": term, "voted_for": voted_for})
+        data = json.dumps({"term": term, "voted_for": voted_for, "commit_index": commit_index})
         with self._lock:
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(data)
@@ -124,9 +127,11 @@ class WAL:
     def _load_hard_state(self) -> dict:
         path = self._hard_state_path()
         if not os.path.exists(path):
-            return {"term": 0, "voted_for": None}
+            return {"term": 0, "voted_for": None, "commit_index": 0}
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            state = json.load(f)
+            state.setdefault("commit_index", 0)
+            return state
 
     # ------------------------------------------------------------------
     # Log entries

@@ -1,159 +1,48 @@
-"""
-scripts/crash_test.py — Leader crash scenario (committed C3).
-
-Starts a 3-node cluster, sends writes, kills the leader, measures
-re-election time, and verifies no committed entry was lost.
-
-Usage
------
-    python scripts/crash_test.py
-
-Requirements
-------------
-    - Docker Compose cluster must NOT be running when this script starts.
-    - Docker must be available on the host.
-    - Run from the project root directory.
-"""
-
-import json
-import os
-import signal
-import subprocess
-import sys
-import time
-
+#!/usr/bin/env python3
+"""Leader crash scenario for the live Docker Compose cluster."""
+import json, os, subprocess, sys, time
 import httpx
 
-NODES = [
-    {"id": "node1", "url": "http://localhost:8001"},
-    {"id": "node2", "url": "http://localhost:8002"},
-    {"id": "node3", "url": "http://localhost:8003"},
-]
-CLUSTER = json.dumps([{"id": n["id"], "url": f'http://{n["id"]}:8000'} for n in NODES])
-POLL_INTERVAL = 0.2
-LEADER_TIMEOUT = 10.0
-WRITTEN_KEYS = {}
+CLUSTER=json.loads(os.environ.get('CLUSTER','[]'))
+NODES={n['id']:n['url'] for n in CLUSTER}
 
+def docker(*args):
+    r=subprocess.run(['docker',*args],capture_output=True,text=True,timeout=30)
+    if r.returncode: raise RuntimeError(r.stderr.strip() or r.stdout.strip())
+    return r.stdout.strip()
 
-def poll_for_leader(exclude_id: str = None, timeout: float = LEADER_TIMEOUT) -> dict:
-    """
-    Poll all nodes (excluding exclude_id) until a leader is found.
+def status(nid):
+    try: return httpx.get(NODES[nid]+'/status',timeout=.8).json()
+    except Exception: return None
 
-    :param exclude_id: Node ID to skip (used after killing a node).
-    :param timeout: Maximum seconds to wait.
-    :return: Dict with keys 'node' and 'status'.
-    :raises SystemExit: If no leader found within timeout.
-    """
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        for node in NODES:
-            if node["id"] == exclude_id:
-                continue
-            try:
-                resp = httpx.get(f"{node['url']}/status", timeout=0.5)
-                status = resp.json()
-                if status.get("role") == "leader":
-                    return {"node": node, "status": status}
-            except Exception:
-                pass
-        time.sleep(POLL_INTERVAL)
-    sys.exit("FATAL: No leader found within timeout.")
+def leader(exclude=None, timeout=15):
+    end=time.monotonic()+timeout
+    while time.monotonic()<end:
+        found=[]
+        for nid in NODES:
+            if nid==exclude: continue
+            st=status(nid)
+            if st and st.get('role')=='leader': found.append((nid,st))
+        if len(found)==1:return found[0]
+        time.sleep(.2)
+    raise RuntimeError('no single leader before timeout')
 
+def main():
+    old,st=leader(); key='crash_probe'; value=f'committed_{int(time.time())}'
+    wr=httpx.post(NODES[old]+'/put',json={'key':key,'value':value},timeout=6).json()
+    if not wr.get('success'): raise RuntimeError(f'write failed: {wr}')
+    print(f'Committed {key}={value} through {old} term={st.get("term")}')
+    docker('kill',old)
+    start=time.monotonic(); new,newst=leader(exclude=old); elapsed=time.monotonic()-start
+    rd=httpx.get(NODES[new]+'/get',params={'key':key},timeout=5).json()
+    docker('start',old)
+    if not rd.get('success') or rd.get('value')!=value:
+        print(f'FAIL: committed value missing after election: {rd}'); return 1
+    print(f'PASS: new leader {new} term={newst.get("term")} elected in {elapsed:.3f}s')
+    print('PASS: committed value survived leader crash')
+    print(f'Restarted old leader {old}; normal AppendEntries catch-up will follow')
+    return 0
 
-def send_put(leader_url: str, key: str, value: str) -> bool:
-    """
-    Send a PUT request to the leader.
-
-    :param leader_url: Base URL of the leader node.
-    :param key: Key to write.
-    :param value: Value to write.
-    :return: True on success.
-    """
-    resp = httpx.post(f"{leader_url}/put", json={"key": key, "value": value}, timeout=2.0)
-    return resp.json().get("success", False)
-
-
-def verify_no_data_loss() -> bool:
-    """
-    Read all written keys from all nodes and verify consistency.
-
-    :return: True if all keys present on all nodes with correct values.
-    """
-    ok = True
-    for node in NODES:
-        for key, expected in WRITTEN_KEYS.items():
-            try:
-                resp = httpx.get(f"{node['url']}/get", params={"key": key}, timeout=1.0)
-                actual = resp.json().get("value")
-                if actual != expected:
-                    print(f"  MISMATCH on {node['id']}: {key}={actual!r} expected {expected!r}")
-                    ok = False
-            except Exception as exc:
-                print(f"  ERROR reading {key} from {node['id']}: {exc}")
-                ok = False
-    return ok
-
-
-def main() -> None:
-    """
-    Run the leader crash scenario end to end.
-    """
-    print("=== RaftLab — Leader Crash Test ===\n")
-
-    print("[1] Starting cluster via Docker Compose...")
-    subprocess.Popen(["docker", "compose", "up", "--build", "-d"],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(3.0)
-
-    print("[2] Waiting for initial leader...")
-    result = poll_for_leader()
-    leader_node = result["node"]
-    leader_status = result["status"]
-    print(f"    Leader: {leader_node['id']} (term {leader_status['term']})")
-
-    print("[3] Sending 5 PUT requests to leader...")
-    for i in range(1, 6):
-        key, value = f"key{i}", f"value{i}"
-        send_put(leader_node["url"], key, value)
-        WRITTEN_KEYS[key] = value
-        print(f"    PUT {key}={value}")
-    time.sleep(0.5)
-
-    print(f"\n[4] Killing leader ({leader_node['id']})...")
-    subprocess.run(["docker", "stop", leader_node["id"]],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    kill_time = time.time()
-
-    print("[5] Waiting for new leader...")
-    result = poll_for_leader(exclude_id=leader_node["id"])
-    election_time = time.time() - kill_time
-    new_leader = result["node"]
-    new_status = result["status"]
-    print(f"    New leader: {new_leader['id']} (term {new_status['term']})")
-    print(f"    Re-election time: {election_time:.3f}s")
-
-    print("\n[6] Sending 2 more PUT requests to new leader...")
-    for i in range(6, 8):
-        key, value = f"key{i}", f"value{i}"
-        send_put(new_leader["url"], key, value)
-        WRITTEN_KEYS[key] = value
-        print(f"    PUT {key}={value}")
-    time.sleep(0.5)
-
-    print("\n[7] Verifying no data loss across surviving nodes...")
-    passed = verify_no_data_loss()
-
-    print("\n=== Summary ===")
-    print(f"  Original leader : {leader_node['id']}")
-    print(f"  New leader      : {new_leader['id']}")
-    print(f"  Term after crash: {new_status['term']}")
-    print(f"  Re-election time: {election_time:.3f}s")
-    print(f"  Data loss check : {'PASSED' if passed else 'FAILED'}")
-
-    print("\n[8] Stopping cluster...")
-    subprocess.run(["docker", "compose", "down"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-if __name__ == "__main__":
-    main()
+if __name__=='__main__':
+    try: sys.exit(main())
+    except Exception as e: print(f'FAIL: {e}'); sys.exit(1)

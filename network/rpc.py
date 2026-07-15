@@ -69,10 +69,14 @@ class AppendEntriesPayload(BaseModel):
 class PutPayload(BaseModel):
     key: str
     value: str
+    client_id: str | None = None
+    request_id: int | None = None
 
 
 class DeletePayload(BaseModel):
     key: str
+    client_id: str | None = None
+    request_id: int | None = None
 
 
 @app.post("/request_vote")
@@ -103,6 +107,8 @@ async def put(payload: PutPayload) -> dict:
     :return: {"success": bool, "leader_id": str | None}
     """
     command = {"op": "put", "key": payload.key, "value": payload.value}
+    if payload.client_id is not None and payload.request_id is not None:
+        command.update({"client_id": payload.client_id, "request_id": payload.request_id})
     return await _node.handle_client_write(command)
 
 
@@ -137,6 +143,8 @@ async def delete(payload: DeletePayload) -> dict:
     :return: {"success": bool, "leader_id": str | None}
     """
     command = {"op": "delete", "key": payload.key}
+    if payload.client_id is not None and payload.request_id is not None:
+        command.update({"client_id": payload.client_id, "request_id": payload.request_id})
     return await _node.handle_client_write(command)
 
 

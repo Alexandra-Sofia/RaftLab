@@ -392,6 +392,9 @@ def test_node():
 
         try:
             n = Node()
+            n.log.truncate(1)
+            n.commit_index = 0
+            n.last_applied = 0
             n.current_term = 2
             n._transition_to(ROLE_LEADER)
             n.leader_id = "node1"
@@ -582,6 +585,51 @@ def test_node_wal():
     finally:
         os.environ["LOG_FILE"] = os.path.join(TMPDIR, "node1.log")
 
+
+# ---------------------------------------------------------------------------
+# Client deduplication and full-restart replay
+# ---------------------------------------------------------------------------
+
+def test_client_dedup_and_replay():
+    section("Client retry deduplication / committed replay (§8)")
+    try:
+        n = Node()
+        command = {
+            "op": "put", "key": "dedup", "value": "once",
+            "client_id": "client-A", "request_id": 7,
+        }
+        first = n._apply_to_state_machine(command)
+        second = n._apply_to_state_machine(command)
+        assert first == second
+        assert n.store["dedup"] == "once"
+        assert n.client_sessions["client-A"]["request_id"] == 7
+        ok("duplicate client command returns cached result without a second execution")
+    except AssertionError as e:
+        fail("client deduplication", str(e))
+
+    recovery_dir = tempfile.mkdtemp()
+    old_log_file = os.environ.get("LOG_FILE")
+    try:
+        os.environ["LOG_FILE"] = os.path.join(recovery_dir, "node1.log")
+        wal = WAL(os.path.join(recovery_dir, "wal", "node1"))
+        wal.append_entry({"index": 1, "term": 3, "command": {
+            "op": "put", "key": "survives", "value": "yes",
+            "client_id": "client-R", "request_id": 1,
+        }})
+        wal.save_hard_state(term=3, voted_for=None, commit_index=1)
+        n = Node()
+        assert n.commit_index == 1 and n.last_applied == 1
+        assert n.store.get("survives") == "yes"
+        assert n.client_sessions["client-R"]["request_id"] == 1
+        ok("full restart rebuilds KV state and client sessions from committed WAL prefix")
+    except AssertionError as e:
+        fail("committed state-machine replay", str(e))
+    finally:
+        if old_log_file is None:
+            os.environ.pop("LOG_FILE", None)
+        else:
+            os.environ["LOG_FILE"] = old_log_file
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -595,6 +643,7 @@ def main():
     test_wal()
     test_node()
     test_node_wal()
+    test_client_dedup_and_replay()
 
     print(f"\n{'=' * 50}")
     print(f"Results: {PASS} passed, {FAIL} failed")

@@ -56,16 +56,19 @@ class Node:
         self.voted_for: Optional[str] = hard_state["voted_for"]
 
         self.role: str         = ROLE_FOLLOWER
-        self.commit_index: int = 0
+        recovered_commit = min(int(hard_state.get("commit_index", 0)), len(recovered_entries))
+        self.commit_index: int = recovered_commit
         self.last_applied: int = 0
         self.votes_received: set = set()
         self.next_index: dict  = {}
         self.match_index: dict = {}
         self.leader_id: Optional[str] = None
         self.store: dict       = {}
+        self.client_sessions: dict = {}
 
         self._leader_noop_index: Optional[int] = None
         self.log = RaftLog(wal=self._wal, recovered_entries=recovered_entries)
+        self._rebuild_state_machine()
 
         self._election_timer_reset = asyncio.Event()
         self._lock                 = asyncio.Lock()
@@ -93,7 +96,7 @@ class Node:
 
         Required by Figure 2: updated on stable storage before responding.
         """
-        self._wal.save_hard_state(self.current_term, self.voted_for)
+        self._wal.save_hard_state(self.current_term, self.voted_for, self.commit_index)
 
     def _reset_election_timer(self) -> None:
         self._election_timer_reset.set()
@@ -152,12 +155,40 @@ class Node:
         return candidate_last_index >= self.log.last_index()
 
     def get_status(self) -> dict:
+        """Return protocol state used by diagnostics and the demo dashboard."""
         return {
-            "role":         self.role,
-            "term":         self.current_term,
-            "leader_id":    self.leader_id,
-            "commit_index": self.commit_index,
+            "node_id":         self._node_id,
+            "role":            self.role,
+            "term":            self.current_term,
+            "leader_id":       self.leader_id,
+            "commit_index":    self.commit_index,
+            "last_applied":    self.last_applied,
+            "last_log_index":  self.log.last_index(),
+            "last_log_term":   self.log.last_term(),
+            "voted_for":       self.voted_for,
+            "quorum":          self._quorum(),
+            "next_index":      dict(self.next_index) if self.role == ROLE_LEADER else {},
+            "match_index":     dict(self.match_index) if self.role == ROLE_LEADER else {},
+            "client_sessions": len(self.client_sessions),
         }
+
+    def _rebuild_state_machine(self) -> None:
+        """Replay committed WAL entries after restart.
+
+        commitIndex is persisted as an implementation extension. The KV store,
+        lastApplied, and client deduplication table are reconstructed by replaying
+        exactly the committed prefix of the recovered log.
+        """
+        for index in range(1, self.commit_index + 1):
+            entry = self.log.get(index)
+            self._apply_to_state_machine(entry["command"])
+            self.last_applied = index
+        if self.commit_index:
+            logger.log_event("state_machine_rebuilt", {
+                "commit_index": self.commit_index,
+                "last_applied": self.last_applied,
+                "keys": len(self.store),
+            })
 
     # ------------------------------------------------------------------
     # Election timer
@@ -420,6 +451,7 @@ class Node:
         for n in range(self.log.last_index(), self.commit_index, -1):
             if self._is_replicated_on_quorum(n) and self.log.term_at(n) == self.current_term:
                 self.commit_index = n
+                self._save_hard_state()
                 logger.log_event("commit", {"index": n, "term": self.current_term})
                 break
 
@@ -453,13 +485,41 @@ class Node:
                     })
             await asyncio.sleep(0.01)
 
-    def _apply_to_state_machine(self, command: dict) -> None:
-        """Apply one KV command to the in-memory store."""
+    def _apply_to_state_machine(self, command: dict) -> dict:
+        """Apply one KV command with optional exactly-once deduplication.
+
+        Commands carrying client_id and request_id follow the paper's client
+        serial-number scheme. Replayed or retried requests return the cached
+        response and are not executed a second time.
+        """
+        client_id = command.get("client_id")
+        request_id = command.get("request_id")
+        if client_id is not None and request_id is not None:
+            previous = self.client_sessions.get(client_id)
+            if previous is not None and request_id <= previous["request_id"]:
+                logger.log_event("duplicate_client_command", {
+                    "client_id": client_id,
+                    "request_id": request_id,
+                })
+                return dict(previous["response"])
+
         op = command.get("op")
         if op == "put":
             self.store[command["key"]] = command["value"]
+            response = {"success": True, "value": command["value"]}
         elif op == "delete":
+            existed = command["key"] in self.store
             self.store.pop(command["key"], None)
+            response = {"success": True, "deleted": existed}
+        else:
+            response = {"success": True}
+
+        if client_id is not None and request_id is not None:
+            self.client_sessions[client_id] = {
+                "request_id": request_id,
+                "response": dict(response),
+            }
+        return response
 
     # ------------------------------------------------------------------
     # RPC handlers
@@ -585,6 +645,7 @@ class Node:
         """Advance commitIndex to match the leader's if it is ahead (Rule 5)."""
         if leader_commit > self.commit_index:
             self.commit_index = min(leader_commit, self.log.last_index())
+            self._save_hard_state()
 
     # ------------------------------------------------------------------
     # Client handlers
@@ -601,17 +662,31 @@ class Node:
             if self.role != ROLE_LEADER:
                 logger.log_event("client_redirect", {"leader_id": self.leader_id})
                 return {"success": False, "leader_id": self.leader_id}
+
+            client_id = command.get("client_id")
+            request_id = command.get("request_id")
+            if client_id is not None and request_id is not None:
+                previous = self.client_sessions.get(client_id)
+                if previous is not None and request_id <= previous["request_id"]:
+                    return {**previous["response"], "deduplicated": True}
+
             index = self.log.append(self.current_term, command)
             logger.log_event("client_write", {"index": index, "command": command})
             await self._advance_commit_index()
 
-        return await self._wait_for_apply(index)
+        return await self._wait_for_apply(index, command)
 
-    async def _wait_for_apply(self, index: int) -> dict:
+    async def _wait_for_apply(self, index: int, command: Optional[dict] = None) -> dict:
         """Block until the log entry at index is applied or leadership is lost."""
         while True:
             async with self._lock:
                 if self.last_applied >= index:
+                    if command is not None:
+                        client_id = command.get("client_id")
+                        request_id = command.get("request_id")
+                        session = self.client_sessions.get(client_id) if client_id is not None else None
+                        if session is not None and request_id is not None and session["request_id"] >= request_id:
+                            return dict(session["response"])
                     return {"success": True}
                 if self.role != ROLE_LEADER:
                     return {"success": False, "leader_id": self.leader_id}
