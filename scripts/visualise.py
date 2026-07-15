@@ -95,6 +95,18 @@ def ts_to_ms(ts: str) -> float:
         return 0.0
 
 
+def format_timestamp(ts: str) -> str:
+    """Format an event timestamp as YYYY-MM-DD HH:MM:SS.mmm UTC."""
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.astimezone(timezone.utc)
+        return dt.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + " UTC"
+    except Exception:
+        return ts
+
+
 def build_html(events: list[dict], out_path: str) -> None:
     if not events:
         sys.exit("No events found — check --logs path.")
@@ -137,9 +149,11 @@ def build_html(events: list[dict], out_path: str) -> None:
             cmd = ev.get("command", {})
             label = f"write {cmd.get('key','')}={cmd.get('value','')}"
 
-        tooltip = json.dumps(ev, default=str, indent=2)
+        readable_timestamp = format_timestamp(str(ev.get("timestamp", "")))
+        tooltip = f"Time: {readable_timestamp}\n\n" + json.dumps(ev, default=str, indent=2)
         js_events.append({
             "t":       round(t, 1),
+            "timestamp": readable_timestamp,
             "node":    node,
             "type":    etype,
             "label":   label,
@@ -176,6 +190,7 @@ def build_html(events: list[dict], out_path: str) -> None:
 </head>
 <body>
 <h1>RaftLab — Protocol Timeline</h1>
+<div style="padding:8px 24px 0;color:#aaa;font-size:.8rem">{format_timestamp(events[0]["timestamp"])} → {format_timestamp(events[-1]["timestamp"])} · times shown in UTC</div>
 <div id="controls">
   <label>Zoom: <input id="zoom" type="range" min="1" max="20" value="4" step="0.5"></label>
   <span id="zoom-val" style="font-size:.85rem;color:#aaa">4×</span>

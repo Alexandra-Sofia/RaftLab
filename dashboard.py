@@ -369,12 +369,28 @@ def latest_measurements_card():
     )
 
 
+def format_event_timestamp(raw_timestamp: object) -> str:
+    """Return an ISO event timestamp in a compact, human-readable UTC form."""
+    if not raw_timestamp:
+        return "—"
+    text = str(raw_timestamp)
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.astimezone(timezone.utc)
+        # Milliseconds are useful for ordering closely spaced Raft events.
+        return parsed.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + " UTC"
+    except (TypeError, ValueError):
+        return text
+
+
 def event_rows(events):
     rows = []
     for ev in events:
         etype = str(ev.get("event_type", ""))
         color = EVENT_COLOR.get(etype,"#c8c0b8")
-        ts = ev.get("timestamp","")[-12:-4]
+        ts = format_event_timestamp(ev.get("timestamp"))
         nid = str(ev.get("_node", ev.get("node_id", "")))
         extra = {k:v for k,v in ev.items() if k not in ("timestamp","node_id","event_type","_node")}
         extra_str = "  ".join(f"{k}={v}" for k, v in list(extra.items())[:5])
